@@ -123,8 +123,14 @@
     (document.body || document.documentElement).appendChild(box);
   }
 
+  let reminderTimer = null;
+
   aiClient?.onConfigChange?.((cfg) => {
     if (cfg?.hasApiKey) {
+      if (reminderTimer) {
+        clearTimeout(reminderTimer);
+        reminderTimer = null;
+      }
       document.getElementById(BANNER_ID)?.remove();
     }
   });
@@ -133,7 +139,10 @@
     if (isLoginRoute() || isExamRoute()) return null;
     const cfg = await aiClient?.getConfig?.();
     if (!cfg?.hasApiKey && !cfg?.apiKey) {
-      setTimeout(() => {
+      if (reminderTimer) clearTimeout(reminderTimer);
+      reminderTimer = setTimeout(() => {
+        reminderTimer = null;
+        if (aiClient?.getCachedConfigSync?.()?.hasApiKey) return;
         if (!isLoginRoute() && !isExamRoute()) {
           showApiSetupReminder();
         }
@@ -144,9 +153,7 @@
   }
 
   const onReady = () => {
-    setTimeout(() => {
-      initializeApiKeyManager().catch(() => {});
-    }, 1500);
+    initializeApiKeyManager().catch(() => {});
   };
 
   if (document.readyState === "loading") {

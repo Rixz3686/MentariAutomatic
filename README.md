@@ -82,6 +82,10 @@ Panel kecil di halaman dashboard MENTARI berisi pet mini yang bisa kamu ajak mai
 - Dilengkapi **MentariFetchGuard** untuk mencegah badai HTTP 429 saat membuka shortcut.
 - Transport AI & penyimpanan API Key terpusat di Service Worker + `chrome.storage.local` melalui modul bersama (`aiProtocol.js` & `aiClient.js`), serta kanal perintah terisolasi dari skrip halaman.
 - Tab **Riwayat**, Smart Kuesioner, dan Quiz Helper paralel cepat dengan cache per-pengguna dan validasi opsi ketat.
+- **Transport AI streaming (SSE)**: seluruh permintaan AI kini dikirim dengan `stream: true` dan diurai bertahap oleh `createSseDecoder()` di `aiProtocol.js`. Potongan jawaban dikirim sebagai `CHUNK` (delta saja, bukan salinan teks penuh) lewat Port `mentari:ai-stream`, sehingga Service Worker tetap hidup selama stream, `AbortSignal` membatalkan permintaan seketika, dan tidak ada lagi penundaan akibat gateway yang membuffer jawaban penuh.
+- **Hasil parsial saat timeout**: bila batas waktu tercapai, teks yang sudah diterima tetap dipakai (mode parsial) alih-alih membuang seluruh jawaban.
+- **Fallback otomatis per endpoint**: gateway yang menolak `stream: true`, membalas JSON utuh, atau hanya mendukung `max_completion_tokens`/tanpa `reasoning_effort` dideteksi, di-retry otomatis, lalu diingat melalui cache kapabilitas.
+- **Hook progres**: `MentariQuizSolver`/`MentariKuisionerSolver` meneruskan `onProgress({ chars, text })` dan `onStatus` dari pemanggil sehingga panel dapat menampilkan progres token pertama.
 
 ## 🛠️ Cara Instalasi
 
@@ -96,7 +100,7 @@ Untuk hasil paling optimal tanpa peringatan manifest di Edge/Chrome:
 4. Tekan Alt+Shift+M kapan saja di halaman MENTARI untuk membuka/menutup panel Mentari Mod
 ```
 
-*(Untuk membuat file `.zip` distribusi rilis, jalankan `python scripts/build-chromium.py` — hasilnya tersimpan di `dist/mentari-mod-edge-chrome-v3.0.zip`.)*
+*(Untuk membuat file `.zip` distribusi rilis, jalankan `python scripts/build-chromium.py` — hasilnya tersimpan di `dist/mentari-mod-edge-chrome-v3.0.1.zip`.)*
 
 ### Mises Browser (iOS / Android)
 

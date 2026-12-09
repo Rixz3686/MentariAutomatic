@@ -453,7 +453,7 @@
 
     try {
       const aiClient = getAiClient();
-      if (!aiClient?.chatCompletion) {
+      if (!aiClient || (!aiClient.chatCompletion && !aiClient.streamChatCompletion)) {
         return {
           answers: heuristics,
           mode: allDefaultYa ? "default-ya" : "heuristic",
@@ -462,7 +462,7 @@
       }
 
       const useDirect = typeof opts.fetchImpl === "function" || !aiClient.hasExtensionRuntime?.();
-      const res = await aiClient.chatCompletion({
+      const request = {
         ...(useDirect ? { baseUrl: routeConfig.baseUrl, apiKey: routeConfig.apiKey } : {}),
         model: routeConfig.model,
         messages: [{ role: "user", content: promptText }],
@@ -471,7 +471,19 @@
         timeoutMs,
         signal: opts.signal,
         fetchImpl: opts.fetchImpl,
-      });
+      };
+      // Streaming dipakai lebih dulu: batas waktu tidak lagi membuang seluruh
+      // jawaban (partial tetap dipakai), dan progres bisa ditampilkan ke HUD.
+      const res =
+        typeof aiClient.streamChatCompletion === "function"
+          ? await aiClient.streamChatCompletion(request, {
+              onStatus: typeof opts.onStatus === "function" ? opts.onStatus : undefined,
+              onChunk:
+                typeof opts.onProgress === "function"
+                  ? (_delta, full) => opts.onProgress({ chars: full.length, text: full })
+                  : undefined,
+            })
+          : await aiClient.chatCompletion(request);
       if (!res.ok) {
         throw new Error(res.error || `AI HTTP ${res.status}`);
       }

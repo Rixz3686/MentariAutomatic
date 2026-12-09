@@ -286,12 +286,12 @@
     }
 
     const aiClient = getAiClient();
-    if (!aiClient?.chatCompletion) {
+    if (!aiClient || (!aiClient.chatCompletion && !aiClient.streamChatCompletion)) {
       throw new Error("MentariAiClient tidak tersedia.");
     }
 
     const useDirect = typeof opts.fetchImpl === "function" || !aiClient.hasExtensionRuntime?.();
-    const res = await aiClient.chatCompletion({
+    const request = {
       ...(useDirect ? { baseUrl, apiKey: routeConfig?.apiKey } : {}),
       model,
       messages: [{ role: "user", content: prompt }],
@@ -301,7 +301,19 @@
       timeoutMs,
       signal,
       fetchImpl: opts.fetchImpl,
-    });
+    };
+    // Streaming: progres per potongan jawaban + hasil parsial tetap dipakai
+    // bila batas waktu terlampaui (tidak lagi membuang seluruh batch).
+    const res =
+      typeof aiClient.streamChatCompletion === "function"
+        ? await aiClient.streamChatCompletion(request, {
+            onStatus: typeof opts.onStatus === "function" ? opts.onStatus : undefined,
+            onChunk:
+              typeof opts.onChunkProgress === "function"
+                ? (_delta, full) => opts.onChunkProgress({ chars: full.length, text: full })
+                : undefined,
+          })
+        : await aiClient.chatCompletion(request);
     if (!res.ok) {
       const err = new Error(res.error || `API Error ${res.status}`);
       err.status = res.status;

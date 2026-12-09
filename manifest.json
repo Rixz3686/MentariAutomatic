@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Mentari Mod - Ekstensi Belajar UNPAM",
-  "version": "3.0",
+  "version": "3.0.1",
   "description": "Ekstensi belajar MENTARI UNPAM dengan pelacakan forum, bantuan quiz, smart kuesioner, dan presensi. v3.0 Revised • Tuning by Rixz (Fork of Alfinas Sandi).",
   "minimum_chrome_version": "116",
   "permissions": ["scripting", "activeTab", "storage"],
@@ -61,7 +61,8 @@
         "src/content/kuisionerSolver.js",
         "src/content/kuisioner.js",
         "src/content/quizSolver.js",
-        "src/content/quiz.js"
+        "src/content/quiz.js",
+        "src/content/forumSort.js"
       ]
     },
     {

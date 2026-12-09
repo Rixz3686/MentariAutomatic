@@ -9,4 +9,7 @@ Thumbs.db
 *.pem
 *.crx
 __pycache__/
+*.pyc
 dist/
+.kilo/
+anti-slop/

@@ -245,7 +245,7 @@
         window.toggleTokenPopup();
       }
     });
-    stack.insertBefore(btn, themeBtn);
+    (themeBtn.parentNode || stack).insertBefore(btn, themeBtn);
   }
 
   function ensurePetPlayground() {

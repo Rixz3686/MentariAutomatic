@@ -35,6 +35,10 @@
     parseRetryAfterMs,
     isMaxCompletionTokensError,
     extractModelIds,
+    hasReadableStream,
+    createSseDecoder,
+    extractDeltaText,
+    extractDeltaReasoning,
   } = protocol;
 
   const MENTARI_ACTIVE_SCRIPTS = [
@@ -49,6 +53,7 @@
     "src/content/kuisioner.js",
     "src/content/quizSolver.js",
     "src/content/quiz.js",
+    "src/content/forumSort.js",
   ];
 
   const MY_UNPAM_ACTIVE_SCRIPTS = [
@@ -66,10 +71,12 @@
   const EXT_UI_PATHS = ["src/options/options.html", "src/popup/popup.html"];
 
   const activeAiRequests = new Map();
+  const MAX_RAW_STREAM_ACCUM = 256 * 1024;
   const pendingInjections = new Map();
   const pendingTabInjections = new Set();
   const noReasoningEffortEndpoints = new Set();
   const maxCompletionTokensEndpoints = new Set();
+  const streamUnsupportedEndpoints = new Set();
 
   function rememberEndpointCapability(cache, key) {
     if (!key) return;
@@ -99,6 +106,7 @@
   }
 
   function isAllowedContentSender(sender) {
+    if (chrome?.runtime?.id && sender?.id && sender.id !== chrome.runtime.id) return false;
     if (!sender?.tab) return false;
     if (typeof sender.frameId === "number" && sender.frameId !== 0) return false;
     const senderUrl = sender.url || sender.tab.url || "";
@@ -412,6 +420,104 @@
     };
   }
 
+  /**
+   * Shared credential/target resolution for AI requests (chat + streaming).
+   * Enforces the same sender boundary (content scripts can never supply their
+   * own baseUrl/apiKey) and the optional host-permission gate before any fetch.
+   */
+  async function resolveAiTarget(payload, sender, reqState) {
+    const isExtUi = isExtensionPageSender(sender, EXT_UI_PATHS);
+    const isContentCaller = Boolean(sender?.tab) && !isExtUi;
+    const stored = await readStoredConfig();
+    if (reqState?.aborted) {
+      return { ok: false, res: { ok: false, status: 0, aborted: true, retryable: false, error: "Aborted" } };
+    }
+
+    let apiKey = stored.apiKey;
+    let baseUrl = stored.baseUrl;
+    if (!isContentCaller) {
+      const hasExplicitBase = Boolean(String(payload?.baseUrl || "").trim());
+      const hasExplicitKey = Boolean(String(payload?.apiKey || "").trim());
+      if (hasExplicitBase) {
+        const rawExplicitBase = String(payload.baseUrl).trim();
+        if (!isValidBaseUrl(rawExplicitBase)) {
+          return { ok: false, res: { ok: false, status: 400, retryable: false, error: "Base URL AI tidak valid." } };
+        }
+        const candidateBase = normalizeBaseUrl(rawExplicitBase);
+        if (!hasExplicitKey && candidateBase !== stored.baseUrl && stored.apiKey) {
+          return {
+            ok: false,
+            res: {
+              ok: false,
+              status: 400,
+              retryable: false,
+              error: "Tidak dapat mengirim API key tersimpan ke Base URL berbeda.",
+            },
+          };
+        }
+        baseUrl = candidateBase;
+      }
+      if (hasExplicitKey) {
+        apiKey = String(payload.apiKey).trim();
+      }
+    }
+
+    const model = String(payload?.model || stored.model || DEFAULT_MODEL).trim();
+    const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+    const temperature = typeof payload?.temperature === "number" ? payload.temperature : 0;
+    const maxTokens = Number(payload?.maxTokens) || 400;
+    const topP = typeof payload?.topP === "number" && Number.isFinite(payload.topP) ? payload.topP : undefined;
+    const timeoutMs = Number(payload?.timeoutMs) || 35000;
+
+    if (!apiKey) {
+      return {
+        ok: false,
+        res: {
+          ok: false,
+          status: 401,
+          retryable: false,
+          error: "API key belum dikonfigurasi. Silakan atur API key terlebih dahulu.",
+        },
+      };
+    }
+    if (!isValidBaseUrl(baseUrl)) {
+      return { ok: false, res: { ok: false, status: 400, retryable: false, error: "Base URL AI tidak valid." } };
+    }
+    if (!messages.length) {
+      return { ok: false, res: { ok: false, status: 400, retryable: false, error: "Payload messages AI kosong." } };
+    }
+
+    // Security gate: check optional host permission BEFORE any outbound fetch
+    const permitted = await hasOriginPermission(baseUrl);
+    if (reqState?.aborted) {
+      return { ok: false, res: { ok: false, status: 0, aborted: true, retryable: false, error: "Aborted" } };
+    }
+    if (!permitted) {
+      let host = baseUrl;
+      try {
+        host = new URL(baseUrl).host;
+      } catch {
+        // Keep raw
+      }
+      const originPattern = getOriginPattern(baseUrl);
+      await recordPendingPermission(originPattern, host);
+      return {
+        ok: false,
+        res: {
+          ok: false,
+          status: 0,
+          raw: "",
+          retryable: false,
+          needsPermission: true,
+          originPattern,
+          error: `Akses ke ${host} belum diizinkan. Buka Pengaturan API atau klik ikon Mentari Mod di toolbar lalu tekan "Izinkan Akses ${host}".`,
+        },
+      };
+    }
+
+    return { ok: true, apiKey, baseUrl, model, messages, temperature, maxTokens, topP, timeoutMs };
+  }
+
   async function handleAiChat(requestId, payload, sender) {
     const cleanReqId = String(requestId || "").trim();
     const senderScope = sender?.tab?.id != null ? `tab:${sender.tab.id}` : "ext";
@@ -433,133 +539,25 @@
     }
 
     try {
-      const isExtUi = isExtensionPageSender(sender, EXT_UI_PATHS);
-      const isContentCaller = Boolean(sender?.tab) && !isExtUi;
-      const stored = await readStoredConfig();
-      if (reqState.aborted) {
-        return { ok: false, status: 0, aborted: true, retryable: false, error: "Aborted" };
-      }
+      const target = await resolveAiTarget(payload, sender, reqState);
+      if (!target.ok) return target.res;
+      const { apiKey, baseUrl, model, messages, temperature, maxTokens, topP, timeoutMs } = target;
 
-      let apiKey = stored.apiKey;
-      let baseUrl = stored.baseUrl;
-      if (!isContentCaller) {
-        const hasExplicitBase = Boolean(String(payload?.baseUrl || "").trim());
-        const hasExplicitKey = Boolean(String(payload?.apiKey || "").trim());
-        if (hasExplicitBase) {
-          const rawExplicitBase = String(payload.baseUrl).trim();
-          if (!isValidBaseUrl(rawExplicitBase)) {
-            return { ok: false, status: 400, retryable: false, error: "Base URL AI tidak valid." };
-          }
-          const candidateBase = normalizeBaseUrl(rawExplicitBase);
-          if (!hasExplicitKey && candidateBase !== stored.baseUrl && stored.apiKey) {
-            return {
-              ok: false,
-              status: 400,
-              retryable: false,
-              error: "Tidak dapat mengirim API key tersimpan ke Base URL berbeda.",
-            };
-          }
-          baseUrl = candidateBase;
-        }
-        if (hasExplicitKey) {
-          apiKey = String(payload.apiKey).trim();
-        }
-      }
-
-      const model = String(payload?.model || stored.model || DEFAULT_MODEL).trim();
-      const messages = Array.isArray(payload?.messages) ? payload.messages : [];
-      const temperature = typeof payload?.temperature === "number" ? payload.temperature : 0;
-      const maxTokens = Number(payload?.maxTokens) || 400;
-      const topP = typeof payload?.topP === "number" && Number.isFinite(payload.topP) ? payload.topP : undefined;
-      const timeoutMs = Number(payload?.timeoutMs) || 35000;
-
-      if (!apiKey) {
-        return {
-          ok: false,
-          status: 401,
-          retryable: false,
-          error: "API key belum dikonfigurasi. Silakan atur API key terlebih dahulu.",
-        };
-      }
-      if (!isValidBaseUrl(baseUrl)) {
-        return {
-          ok: false,
-          status: 400,
-          retryable: false,
-          error: "Base URL AI tidak valid.",
-        };
-      }
-      if (!messages.length) {
-        return {
-          ok: false,
-          status: 400,
-          retryable: false,
-          error: "Payload messages AI kosong.",
-        };
-      }
-
-      // Security gate: check optional host permission BEFORE any outbound fetch
-      const permitted = await hasOriginPermission(baseUrl);
-      if (reqState.aborted) {
-        return { ok: false, status: 0, aborted: true, retryable: false, error: "Aborted" };
-      }
-      if (!permitted) {
-        let host = baseUrl;
-        try {
-          host = new URL(baseUrl).host;
-        } catch {
-          // Keep raw
-        }
-        const originPattern = getOriginPattern(baseUrl);
-        await recordPendingPermission(originPattern, host);
-        return {
-          ok: false,
-          status: 0,
-          raw: "",
-          retryable: false,
-          needsPermission: true,
-          originPattern,
-          error: `Akses ke ${host} belum diizinkan. Buka Pengaturan API atau klik ikon Mentari Mod di toolbar lalu tekan "Izinkan Akses ${host}".`,
-        };
-      }
-
-      const runRequest = async ({ withReasoningEffort, useMaxCompletionTokens, omitTemperature }) => {
-        if (reqState.aborted) {
-          return { ok: false, status: 0, raw: "", timedOut: false, aborted: true, error: "Aborted" };
-        }
-        const body = {
+      // Transport streaming: jawaban mengalir tanpa menunggu buffer server, dan
+      // bila batas waktu tercapai hasil parsial tetap dipakai (tidak dibuang).
+      const runRequest = (options) =>
+        streamAiAttempt({
+          apiKey,
+          baseUrl,
           model,
           messages,
-        };
-        if (!omitTemperature) {
-          body.temperature = temperature;
-        }
-        if (useMaxCompletionTokens) {
-          body.max_completion_tokens = maxTokens;
-        } else {
-          body.max_tokens = maxTokens;
-        }
-        if (topP !== undefined) {
-          body.top_p = topP;
-        }
-        if (withReasoningEffort) {
-          body.reasoning_effort = "low";
-        }
-        return fetchTextWithTimeout(
-          `${baseUrl}/chat/completions`,
-          {
-            method: "POST",
-            headers: {
-              Accept: "application/json",
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${apiKey}`,
-            },
-            body: JSON.stringify(body),
-          },
+          temperature,
+          maxTokens,
+          topP,
           timeoutMs,
-          reqState
-        );
-      };
+          reqState,
+          ...options,
+        });
 
       const endpointKey = `${baseUrl}\0${model}`;
       const wantReasoningEffort = isGeminiThinkingModel(model, baseUrl) && !noReasoningEffortEndpoints.has(endpointKey);
@@ -568,19 +566,24 @@
         withReasoningEffort: wantReasoningEffort,
         useMaxCompletionTokens: wantMaxCompTokens,
         omitTemperature: false,
+        noStream: streamUnsupportedEndpoints.has(endpointKey),
       });
       if (!res.ok && !res.aborted && !reqState.aborted && (res.status === 400 || res.status === 422)) {
         const needsMaxComp = !wantMaxCompTokens && isMaxCompletionTokensError(res.raw);
         const omitTemp = needsMaxComp && /temperature/i.test(String(res.raw || ""));
-        if (wantReasoningEffort || needsMaxComp) {
+        const needsNonStream =
+          !streamUnsupportedEndpoints.has(endpointKey) && /stream|sse|event-stream/i.test(String(res.raw || ""));
+        if (wantReasoningEffort || needsMaxComp || needsNonStream) {
           res = await runRequest({
             withReasoningEffort: false,
             useMaxCompletionTokens: wantMaxCompTokens || needsMaxComp,
             omitTemperature: omitTemp,
+            noStream: streamUnsupportedEndpoints.has(endpointKey) || needsNonStream,
           });
           if (res.ok) {
             if (wantReasoningEffort) rememberEndpointCapability(noReasoningEffortEndpoints, endpointKey);
             if (needsMaxComp) rememberEndpointCapability(maxCompletionTokensEndpoints, endpointKey);
+            if (needsNonStream) rememberEndpointCapability(streamUnsupportedEndpoints, endpointKey);
           }
         }
       }
@@ -591,7 +594,10 @@
 
       if (!res.ok) {
         const status = Number(res.status) || 0;
-        const retryable = status === 0 || status === 408 || status === 429 || status >= 500;
+        const retryable =
+          res.retryable !== undefined
+            ? Boolean(res.retryable)
+            : status === 0 || status === 408 || status === 429 || status >= 500;
         return {
           ok: false,
           status,
@@ -602,9 +608,9 @@
         };
       }
 
-      const objects = parseJsonObjects(res.raw);
-      const finishReason = extractFinishReason(objects);
-      const payloadErr = extractPayloadError(objects);
+      const objects = res.raw ? parseJsonObjects(res.raw) : [];
+      const finishReason = res.finishReason || extractFinishReason(objects);
+      const payloadErr = res.content ? null : extractPayloadError(objects);
       if (payloadErr) {
         return {
           ok: false,
@@ -617,7 +623,7 @@
         };
       }
 
-      const content = extractChatContent(objects) || "";
+      const content = res.content || extractChatContent(objects) || "";
       if (!content.trim()) {
         const isFiltered = /content_filter|safety/i.test(String(finishReason || ""));
         return {
@@ -640,6 +646,8 @@
         content,
         finishReason,
         raw: res.raw || "",
+        partial: Boolean(res.partial),
+        truncated: Boolean(res.partial),
         retryable: false,
         error: null,
       };
@@ -648,6 +656,514 @@
         activeAiRequests.delete(reqKey);
       }
     }
+  }
+
+  /**
+   * One streaming attempt against `${baseUrl}/chat/completions`.
+   * Returns the same shape used by handleAiChat so capability-retry logic can
+   * be shared, plus `partial` when the deadline stopped a still-running stream.
+   */
+  async function streamAiAttempt({
+    apiKey,
+    baseUrl,
+    model,
+    messages,
+    temperature,
+    maxTokens,
+    topP,
+    timeoutMs,
+    reqState,
+    onDelta,
+    withReasoningEffort,
+    useMaxCompletionTokens,
+    omitTemperature,
+    noStream,
+  }) {
+    if (reqState.aborted) return { aborted: true };
+
+    const controller = new AbortController();
+    let timedOut = false;
+    reqState.controller = controller;
+    const effectiveTimeout = Math.max(3000, Math.min(120000, Number(timeoutMs) || 35000));
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, effectiveTimeout);
+
+    try {
+      const body = { model, messages };
+      if (!noStream) body.stream = true;
+      if (!omitTemperature) body.temperature = temperature;
+      if (useMaxCompletionTokens) body.max_completion_tokens = maxTokens;
+      else body.max_tokens = maxTokens;
+      if (topP !== undefined) body.top_p = topP;
+      if (withReasoningEffort) body.reasoning_effort = "low";
+
+      let res;
+      try {
+        res = await fetch(`${baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: {
+            Accept: "text/event-stream, application/json",
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if (reqState.aborted) return { aborted: true };
+        if (timedOut) {
+          return {
+            ok: false,
+            status: 408,
+            raw: "",
+            error: `Timeout setelah ${Math.round(effectiveTimeout / 1000)} detik`,
+            retryable: true,
+          };
+        }
+        return { ok: false, status: 0, raw: "", error: err?.message || "Gagal menghubungi server AI.", retryable: true };
+      }
+
+      if (res && res.ok === false) {
+        let raw = "";
+        try {
+          raw = typeof res.text === "function" ? await res.text() : "";
+        } catch {
+          raw = "";
+        }
+        const retryAfterMs = parseRetryAfterMs(res.headers?.get?.("retry-after"));
+        return { ok: false, status: res.status, raw, ...(retryAfterMs != null ? { retryAfterMs } : {}) };
+      }
+
+      const status = Number(res?.status) || 200;
+
+      if (!hasReadableStream(res)) {
+        let raw = "";
+        try {
+          raw = typeof res.text === "function" ? await res.text() : "";
+        } catch {
+          raw = "";
+        }
+        const objects = parseJsonObjects(raw);
+        return {
+          ok: true,
+          status,
+          raw,
+          finishReason: extractFinishReason(objects),
+          content: extractChatContent(objects) || "",
+        };
+      }
+
+      const reader = res.body.getReader();
+      const textDecoder = new TextDecoder();
+      const sse = createSseDecoder();
+      let content = "";
+      let finishReason = "";
+      let finished = false;
+      let rawAccum = "";
+
+      let streamPayloadErr = "";
+
+      const applySsePayload = (rawPayload) => {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(rawPayload);
+        } catch {
+          return;
+        }
+        if (!parsed || typeof parsed !== "object") return;
+        const payloadErr = extractPayloadError(parsed);
+        if (payloadErr) {
+          streamPayloadErr = payloadErr;
+          return;
+        }
+        const fr = extractFinishReason(parsed);
+        if (fr) finishReason = fr;
+        const delta = extractDeltaText(parsed);
+        if (!delta) {
+          const reasoning = extractDeltaReasoning(parsed);
+          if (reasoning && typeof onDelta === "function") onDelta("", reasoning);
+          return;
+        }
+        content += delta;
+        if (typeof onDelta === "function") onDelta(delta, "");
+      };
+
+      try {
+        while (true) {
+          let chunk;
+          try {
+            chunk = await reader.read();
+          } catch (err) {
+            if (timedOut || reqState.aborted) break;
+            throw err;
+          }
+          if (!chunk || chunk.done) {
+            finished = true;
+            break;
+          }
+          const decoded = textDecoder.decode(chunk.value, { stream: true });
+          if (rawAccum.length < MAX_RAW_STREAM_ACCUM) rawAccum += decoded;
+          for (const rawPayload of sse.push(decoded)) {
+            applySsePayload(rawPayload);
+            if (streamPayloadErr) break;
+          }
+          if (streamPayloadErr) break;
+          if (sse.done) {
+            finished = true;
+            break;
+          }
+          if (timedOut || reqState.aborted) break;
+        }
+
+        if (finished && !streamPayloadErr) {
+          const tail = textDecoder.decode();
+          if (tail && rawAccum.length < MAX_RAW_STREAM_ACCUM) rawAccum += tail;
+          for (const rawPayload of sse.push(tail)) {
+            applySsePayload(rawPayload);
+            if (streamPayloadErr) break;
+          }
+          if (!streamPayloadErr) {
+            for (const rawPayload of sse.flush()) {
+              applySsePayload(rawPayload);
+              if (streamPayloadErr) break;
+            }
+          }
+        }
+      } finally {
+        if (!finished) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore cancel errors on already-closed streams
+          }
+        }
+        try {
+          reader.releaseLock?.();
+        } catch {
+          // Ignore release errors
+        }
+      }
+
+      if (reqState.aborted) return { aborted: true };
+      if (streamPayloadErr) {
+        return {
+          ok: false,
+          status,
+          raw: rawAccum,
+          content: "",
+          finishReason,
+          retryable: false,
+          error: streamPayloadErr,
+        };
+      }
+
+      // Server mengabaikan stream:true dan membalas JSON utuh: tetap terbaca.
+      if (!content.trim() && rawAccum.trim()) {
+        const fallbackObjects = parseJsonObjects(rawAccum);
+        const fallbackErr = extractPayloadError(fallbackObjects);
+        if (fallbackErr) {
+          return {
+            ok: false,
+            status,
+            raw: rawAccum,
+            content: "",
+            finishReason: extractFinishReason(fallbackObjects) || finishReason,
+            retryable: false,
+            error: fallbackErr,
+          };
+        }
+        const fallbackContent = extractChatContent(fallbackObjects) || "";
+        if (fallbackContent.trim()) {
+          return {
+            ok: true,
+            status,
+            raw: rawAccum,
+            content: fallbackContent,
+            finishReason: extractFinishReason(fallbackObjects) || finishReason,
+            partial: !finished,
+          };
+        }
+      }
+
+      if (!content.trim()) {
+        if (timedOut) {
+          return {
+            ok: false,
+            status: 408,
+            raw: "",
+            finishReason,
+            error: `Timeout setelah ${Math.round(effectiveTimeout / 1000)} detik`,
+            retryable: true,
+          };
+        }
+        return { ok: true, status, raw: rawAccum, content: "", finishReason, partial: false };
+      }
+
+      return { ok: true, status, content, finishReason, partial: !finished };
+    } finally {
+      clearTimeout(timer);
+      if (reqState.controller === controller) {
+        reqState.controller = null;
+      }
+    }
+  }
+
+  /**
+   * Streaming transport over `chrome.runtime.connect({ name: "mentari:ai-stream" })`.
+   * Kirim delta saja (O(N) IPC, bukan O(N^2) salinan teks penuh) dan tetap
+   * memakai gate izin/credential yang sama dengan jalur mentari:ai-chat.
+   */
+  function handleStreamPort(port) {
+    if (port?.name !== "mentari:ai-stream") return;
+    if (!chrome?.runtime?.id || port?.sender?.id !== chrome.runtime.id) {
+      try {
+        port?.disconnect?.();
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+
+    let closed = false;
+    let activeState = null;
+
+    function safePost(message) {
+      if (closed) return false;
+      try {
+        port.postMessage(message);
+        return true;
+      } catch {
+        closed = true;
+        try {
+          activeState?.abort();
+        } catch {
+          // Ignore
+        }
+        activeState = null;
+        return false;
+      }
+    }
+
+    port.onDisconnect?.addListener(() => {
+      closed = true;
+      try {
+        activeState?.abort();
+      } catch {
+        // Ignore
+      }
+      activeState = null;
+    });
+
+    port.onMessage?.addListener(async (message) => {
+      if (closed || !message || typeof message !== "object") return;
+
+      if (message.type === "ABORT") {
+        try {
+          activeState?.abort();
+        } catch {
+          // Ignore
+        }
+        activeState = null;
+        return;
+      }
+      if (message.type !== "START") return;
+
+      try {
+        activeState?.abort();
+      } catch {
+        // Ignore superseded request errors
+      }
+
+      const sender = port.sender;
+      const requestId = String(message.requestId || "").trim();
+      const payload = message.payload || {};
+      const scope = sender?.tab?.id != null ? `tab:${sender.tab.id}` : "ext";
+      const reqKey = requestId ? `${scope}:${requestId}` : "";
+      const reqState = {
+        aborted: false,
+        controller: null,
+        abort() {
+          this.aborted = true;
+          try {
+            this.controller?.abort();
+          } catch {
+            // Ignore
+          }
+        },
+      };
+      activeState = reqState;
+      if (reqKey) activeAiRequests.set(reqKey, reqState);
+
+      try {
+        if (!isExtensionPageSender(sender, EXT_UI_PATHS) && !isAllowedContentSender(sender)) {
+          safePost({
+            type: "ERROR",
+            status: 403,
+            retryable: false,
+            error: "Konteks pengirim tidak diizinkan.",
+          });
+          return;
+        }
+
+        const target = await resolveAiTarget(payload, sender, reqState);
+        if (reqState.aborted) return;
+        if (!target.ok) {
+          safePost({ type: "ERROR", ...target.res });
+          return;
+        }
+
+        const startedAt = Date.now();
+        safePost({
+          type: "STATUS",
+          stage: "preparing",
+          inputChars: target.messages.reduce((sum, item) => sum + String(item?.content || "").length, 0),
+          model: target.model,
+        });
+
+        const endpointKey = `${target.baseUrl}\0${target.model}`;
+        const wantReasoningEffort =
+          isGeminiThinkingModel(target.model, target.baseUrl) && !noReasoningEffortEndpoints.has(endpointKey);
+        const wantMaxCompTokens = maxCompletionTokensEndpoints.has(endpointKey);
+        let lastChunkStatusAt = 0;
+        let lastThinkingAt = 0;
+
+        const onDelta = (delta, reasoning) => {
+          if (delta) {
+            safePost({ type: "CHUNK", delta });
+            const now = Date.now();
+            if (now - lastChunkStatusAt >= 400) {
+              lastChunkStatusAt = now;
+              safePost({ type: "STATUS", stage: "streaming", elapsedMs: now - startedAt });
+            }
+            return;
+          }
+          if (reasoning) {
+            const now = Date.now();
+            if (now - lastThinkingAt >= 1500) {
+              lastThinkingAt = now;
+              safePost({ type: "STATUS", stage: "thinking", reasoningChars: reasoning.length });
+            }
+          }
+        };
+
+        const runOnce = (options) =>
+          streamAiAttempt({
+            apiKey: target.apiKey,
+            baseUrl: target.baseUrl,
+            model: target.model,
+            messages: target.messages,
+            temperature: target.temperature,
+            maxTokens: target.maxTokens,
+            topP: target.topP,
+            timeoutMs: target.timeoutMs,
+            reqState,
+            onDelta,
+            ...options,
+          });
+
+        let attempt = await runOnce({
+          withReasoningEffort: wantReasoningEffort,
+          useMaxCompletionTokens: wantMaxCompTokens,
+          omitTemperature: false,
+          noStream: streamUnsupportedEndpoints.has(endpointKey),
+        });
+
+        const bailAborted = () => {
+          safePost({ type: "ERROR", status: 0, aborted: true, retryable: false, error: "Aborted" });
+        };
+
+        if (attempt.aborted || reqState.aborted) {
+          bailAborted();
+          return;
+        }
+
+        if (!attempt.ok && (attempt.status === 400 || attempt.status === 422)) {
+          const needsMaxComp = !wantMaxCompTokens && isMaxCompletionTokensError(attempt.raw);
+          const omitTemp = needsMaxComp && /temperature/i.test(String(attempt.raw || ""));
+          const needsNonStream =
+            !streamUnsupportedEndpoints.has(endpointKey) && /stream|sse|event-stream/i.test(String(attempt.raw || ""));
+          if (wantReasoningEffort || needsMaxComp || needsNonStream) {
+            safePost({
+              type: "STATUS",
+              stage: "retrying",
+              reason: needsNonStream ? "no-stream" : "capability",
+            });
+            attempt = await runOnce({
+              withReasoningEffort: false,
+              useMaxCompletionTokens: wantMaxCompTokens || needsMaxComp,
+              omitTemperature: omitTemp,
+              noStream: streamUnsupportedEndpoints.has(endpointKey) || needsNonStream,
+            });
+            if (attempt.ok) {
+              if (wantReasoningEffort) rememberEndpointCapability(noReasoningEffortEndpoints, endpointKey);
+              if (needsMaxComp) rememberEndpointCapability(maxCompletionTokensEndpoints, endpointKey);
+              if (needsNonStream) rememberEndpointCapability(streamUnsupportedEndpoints, endpointKey);
+            }
+          }
+        }
+
+        if (attempt.aborted || reqState.aborted) {
+          bailAborted();
+          return;
+        }
+
+        if (!attempt.ok) {
+          const status = Number(attempt.status) || 0;
+          const retryable =
+            attempt.retryable !== undefined
+              ? attempt.retryable
+              : status === 0 || status === 408 || status === 429 || status >= 500;
+          safePost({
+            type: "ERROR",
+            status,
+            retryable,
+            ...(attempt.retryAfterMs != null ? { retryAfterMs: attempt.retryAfterMs } : {}),
+            error: attempt.error || errorDetail(status, attempt.raw),
+          });
+          return;
+        }
+
+        const content = String(attempt.content || "");
+        if (!content.trim()) {
+          const isFiltered = /content_filter|safety/i.test(String(attempt.finishReason || ""));
+          safePost({
+            type: "ERROR",
+            status: attempt.status || 200,
+            retryable: !isFiltered,
+            error: isFiltered
+              ? "Jawaban diblokir oleh filter keamanan AI."
+              : "Respons AI kosong atau format tidak dikenali.",
+          });
+          return;
+        }
+
+        await clearPendingPermission();
+        safePost({
+          type: "DONE",
+          status: attempt.status || 200,
+          content,
+          finishReason: attempt.finishReason || "",
+          partial: Boolean(attempt.partial),
+          elapsedMs: Date.now() - startedAt,
+        });
+      } catch (err) {
+        safePost({
+          type: "ERROR",
+          status: Number(err?.status) || 0,
+          retryable: true,
+          error: err?.message || "Gagal memproses permintaan streaming AI.",
+        });
+      } finally {
+        if (reqKey && activeAiRequests.get(reqKey) === reqState) {
+          activeAiRequests.delete(reqKey);
+        }
+        if (activeState === reqState) {
+          activeState = null;
+        }
+      }
+    });
   }
 
   async function ensureContentScriptsInjected(tabId, url) {
@@ -958,6 +1474,7 @@
 
   if (typeof chrome !== "undefined") {
     chrome.runtime?.onMessage?.addListener(handleMessage);
+    chrome.runtime?.onConnect?.addListener(handleStreamPort);
 
     chrome.tabs?.onActivated?.addListener(async ({ tabId }) => {
       try {

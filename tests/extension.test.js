@@ -21,6 +21,7 @@ const CONTENT_PATH = path.join(EXT_ROOT, "src", "content", "content.js");
 const FETCH_GUARD_PATH = path.join(EXT_ROOT, "src", "content", "mentariFetchGuard.js");
 const KUISIONER_SOLVER_PATH = path.join(EXT_ROOT, "src", "content", "kuisionerSolver.js");
 const QUIZ_SOLVER_PATH = path.join(EXT_ROOT, "src", "content", "quizSolver.js");
+const FORUM_SORT_PATH = path.join(EXT_ROOT, "src", "content", "forumSort.js");
 
 function makeStorage(initial = {}) {
   const store = new Map(Object.entries(initial).map(([k, v]) => [k, String(v)]));
@@ -2064,3 +2065,582 @@ test("adapter tuning: URL normalization, capability caching, max_completion_toke
   assert.equal(optSetCalls, 1);
   assert.equal(optEls.get("baseUrlInput").value, "https://api.openai.com/v1");
 });
+
+test("SSE streaming: protocol decoder, delta-only CHUNKs via mentari:ai-stream, client accumulation, abort", async (t) => {
+  const origChrome = globalThis.chrome;
+  const origFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.chrome = origChrome;
+    globalThis.fetch = origFetch;
+    delete globalThis.MentariAiProtocol;
+    delete globalThis.MentariAiClient;
+    delete globalThis.MentariQuizSolver;
+    delete globalThis.MentariKuisionerSolver;
+  });
+
+  // 1. Decoder tahan chunk terpotong, CRLF, komentar SSE, dan sentinel [DONE]
+  const protocol = loadFresh(PROTOCOL_PATH, ["MentariAiProtocol"]);
+  const sse = protocol.createSseDecoder();
+  assert.deepEqual(sse.push('data: {"choices":[{"delta":{"content":"He'), []);
+  assert.deepEqual(sse.push('llo"}}]}\r\n\r\ndata: {"choices":[{"delta":{"content":" world"}}]}\n'), [
+    '{"choices":[{"delta":{"content":"Hello"}}]}',
+    '{"choices":[{"delta":{"content":" world"}}]}',
+  ]);
+  assert.deepEqual(sse.push(":keep-alive\n\ndata: [DONE]\n\n"), []);
+  assert.equal(sse.done, true);
+  assert.equal(protocol.extractDeltaText({ choices: [{ delta: { content: "Hi" } }] }), "Hi");
+  assert.equal(protocol.extractDeltaText({ candidates: [{ content: { parts: [{ text: "Yo" }] } }] }), "Yo");
+  assert.equal(protocol.extractDeltaText({ choices: [{ delta: { role: "assistant" } }] }), "");
+  assert.equal(protocol.extractDeltaReasoning({ choices: [{ delta: { reasoning_content: "hm" } }] }), "hm");
+  const hashA = protocol.hashPromptPayload({ baseUrl: "u", model: "m", messages: [{ role: "user", content: "a" }] });
+  const hashB = protocol.hashPromptPayload({ baseUrl: "u", model: "m", messages: [{ role: "user", content: "b" }] });
+  assert.notEqual(hashA, hashB);
+  assert.equal(hashA, protocol.hashPromptPayload({ baseUrl: "u", model: "m", messages: [{ role: "user", content: "a" }] }));
+
+  // 2. Port mentari:ai-stream mengirim delta saja lalu DONE berisi teks penuh
+  const storeData = {
+    mentari_ai_config: {
+      apiKey: "sk-test",
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-4o-mini",
+      provider: "openai",
+    },
+  };
+  let connectListener = null;
+  globalThis.chrome = {
+    runtime: {
+      id: "ext-test",
+      lastError: null,
+      onConnect: {
+        addListener(fn) {
+          connectListener = fn;
+        },
+      },
+    },
+    storage: {
+      local: {
+        get: async (keys) => {
+          const out = {};
+          for (const k of keys) {
+            if (k in storeData) out[k] = storeData[k];
+          }
+          return out;
+        },
+        set: async (items) => Object.assign(storeData, items),
+        remove: async (keys) => {
+          for (const k of keys) delete storeData[k];
+        },
+      },
+    },
+    permissions: { contains: async () => true },
+  };
+  loadFresh(SW_PATH);
+  assert.equal(typeof connectListener, "function");
+
+  const encoder = new TextEncoder();
+  const sseBody = (chunks) => ({
+    getReader() {
+      let idx = 0;
+      return {
+        async read() {
+          if (idx >= chunks.length) return { done: true, value: undefined };
+          return { done: false, value: encoder.encode(chunks[idx++]) };
+        },
+        async cancel() {},
+        releaseLock() {},
+      };
+    },
+  });
+
+  const fetchBodies = [];
+  globalThis.fetch = async (url, init) => {
+    fetchBodies.push({ url, body: JSON.parse(init.body) });
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/event-stream" },
+      body: sseBody([
+        'data: {"choices":[{"delta":{"content":"Part1 "}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"Part2"}}]}\n\n',
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        "data: [DONE]\n\n",
+      ]),
+    };
+  };
+
+  const makePort = (sender) => {
+    const port = {
+      name: "mentari:ai-stream",
+      sender,
+      posted: [],
+      onMessage: {
+        addListener(fn) {
+          port.onMessageFn = fn;
+        },
+      },
+      onDisconnect: {
+        addListener(fn) {
+          port.onDisconnectFn = fn;
+        },
+      },
+      postMessage(msg) {
+        port.posted.push(msg);
+      },
+    };
+    return port;
+  };
+
+  const port = makePort({ id: "ext-test", tab: { id: 5, url: "https://mentari.unpam.ac.id/home" } });
+  connectListener(port);
+  await port.onMessageFn({
+    type: "START",
+    requestId: "s1",
+    payload: { messages: [{ role: "user", content: "hi" }] },
+  });
+
+  const chunks = port.posted.filter((m) => m.type === "CHUNK");
+  assert.deepEqual(chunks.map((m) => m.delta), ["Part1 ", "Part2"]);
+  assert.equal("content" in chunks[0], false);
+  const doneMsg = port.posted.find((m) => m.type === "DONE");
+  assert.equal(doneMsg.content, "Part1 Part2");
+  assert.equal(doneMsg.finishReason, "stop");
+  assert.equal(fetchBodies[0].body.stream, true);
+  assert.ok(port.posted.some((m) => m.type === "STATUS" && m.stage === "preparing"));
+
+  // 3. Sender tidak berwenang ditolak sebelum ada fetch
+  const evil = makePort({ id: "ext-test", tab: { id: 9, url: "https://evil.example/" } });
+  connectListener(evil);
+  await evil.onMessageFn({ type: "START", requestId: "s2", payload: { messages: [{ role: "user", content: "hi" }] } });
+  assert.equal(evil.posted.find((m) => m.type === "ERROR").status, 403);
+  assert.equal(fetchBodies.length, 1);
+
+  // 4. Jalur klien (direct): delta dipanggil bertahap lalu konten penuh dikembalikan
+  globalThis.chrome = undefined;
+  const aiClient = loadFresh(AI_CLIENT_PATH, ["MentariAiClient"]);
+  const deltas = [];
+  const streamRes = await aiClient.streamChatCompletion(
+    {
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: "sk-test",
+      model: "gpt-4o-mini",
+      messages: [{ role: "user", content: "hi" }],
+      timeoutMs: 5000,
+      fetchImpl: globalThis.fetch,
+    },
+    {
+      onChunk: (delta) => {
+        deltas.push(delta);
+      },
+    }
+  );
+  assert.equal(streamRes.ok, true);
+  assert.equal(streamRes.content, "Part1 Part2");
+  assert.deepEqual(deltas, ["Part1 ", "Part2"]);
+
+  // 4b. chatCompletion({ preferStream: true }) memakai transport yang sama
+  const preferRes = await aiClient.chatCompletion({
+    baseUrl: "https://api.openai.com/v1",
+    apiKey: "sk-test",
+    model: "gpt-4o-mini",
+    messages: [{ role: "user", content: "hi" }],
+    timeoutMs: 5000,
+    preferStream: true,
+    fetchImpl: globalThis.fetch,
+  });
+  assert.equal(preferRes.ok, true);
+  assert.equal(preferRes.content, "Part1 Part2");
+
+  // 5. Endpoint tanpa streaming tetap terbaca (fallback JSON utuh)
+  const plainRes = await aiClient.streamChatCompletion({
+    baseUrl: "https://api.openai.com/v1",
+    apiKey: "sk-test",
+    model: "gpt-4o-mini",
+    messages: [{ role: "user", content: "hi" }],
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ choices: [{ message: { content: "Plain answer" }, finish_reason: "stop" }] }),
+    }),
+  });
+  assert.equal(plainRes.ok, true);
+  assert.equal(plainRes.content, "Plain answer");
+
+  // 6. AbortSignal membatalkan stream dengan AbortError (paritas chatCompletion)
+  const controller = new AbortController();
+  const pendingStream = aiClient.streamChatCompletion({
+    baseUrl: "https://api.openai.com/v1",
+    apiKey: "sk-test",
+    model: "gpt-4o-mini",
+    messages: [{ role: "user", content: "hi" }],
+    timeoutMs: 5000,
+    signal: controller.signal,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/event-stream" },
+      body: {
+        getReader() {
+          return {
+            read() {
+              return new Promise((_resolve, reject) => {
+                const err = new Error("aborted");
+                err.name = "AbortError";
+                reject(err);
+              });
+            },
+            async cancel() {},
+            releaseLock() {},
+          };
+        },
+      },
+    }),
+  });
+  controller.abort();
+  await assert.rejects(pendingStream, (err) => err.name === "AbortError");
+
+  // 7. Solver memakai streaming lebih dulu saat tersedia
+  globalThis.MentariAiProtocol = protocol;
+  globalThis.MentariAiClient = {
+    hasExtensionRuntime: () => false,
+    chatCompletion: async () => {
+      throw new Error("chatCompletion seharusnya tidak dipakai bila streaming tersedia");
+    },
+    streamChatCompletion: async () => ({
+      ok: true,
+      status: 200,
+      content: '```json\n[{"n":1,"a":"f","r":"Opsi keenam"}]\n```',
+    }),
+  };
+  const qSolver = loadFresh(QUIZ_SOLVER_PATH, ["MentariQuizSolver"]);
+  const solved = await qSolver.solveAllParallel(
+    { apiKey: "sk-q", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+    [{ number: 1, question: "Pilih huruf ke-6", options: ["a", "b", "c", "d", "e", "f"] }]
+  );
+  assert.equal(solved.length, 1);
+  assert.equal(solved[0].letter, "f");
+  assert.equal(solved[0].fallback, false);
+});
+
+test("handleAiChat: unified streaming transport (SSE + JSON fallback) keeps result shape", async (t) => {
+  const origChrome = globalThis.chrome;
+  const origFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.chrome = origChrome;
+    globalThis.fetch = origFetch;
+    delete globalThis.MentariAiProtocol;
+  });
+
+  const storeData = {
+    mentari_ai_config: {
+      apiKey: "sk-test",
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-4o-mini",
+      provider: "openai",
+    },
+  };
+  globalThis.chrome = {
+    runtime: { id: "ext-test", lastError: null },
+    storage: {
+      local: {
+        get: async (keys) => {
+          const out = {};
+          for (const k of keys) {
+            if (k in storeData) out[k] = storeData[k];
+          }
+          return out;
+        },
+        set: async (items) => Object.assign(storeData, items),
+        remove: async (keys) => {
+          for (const k of keys) delete storeData[k];
+        },
+      },
+    },
+    permissions: { contains: async () => true },
+  };
+  loadFresh(PROTOCOL_PATH, ["MentariAiProtocol"]);
+  const sw = loadFresh(SW_PATH);
+
+  const encoder = new TextEncoder();
+  const bodyOf = (chunks) => ({
+    getReader() {
+      let idx = 0;
+      return {
+        async read() {
+          if (idx >= chunks.length) return { done: true, value: undefined };
+          return { done: false, value: encoder.encode(chunks[idx++]) };
+        },
+        async cancel() {},
+        releaseLock() {},
+      };
+    },
+  });
+
+  const bodies = [];
+  globalThis.fetch = async (_url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/event-stream" },
+      body: bodyOf([
+        'data: {"choices":[{"delta":{"content":"Halo "}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"dunia"}}]}\n\n',
+        "data: [DONE]\n\n",
+      ]),
+    };
+  };
+
+  const streamed = await sw.handleAiChat("r1", { messages: [{ role: "user", content: "hi" }] });
+  assert.equal(streamed.ok, true);
+  assert.equal(streamed.content, "Halo dunia");
+  assert.equal(bodies[0].stream, true);
+
+  // Endpoint mengabaikan stream:true (membalas JSON utuh): tetap terbaca utuh
+  const plainJson = JSON.stringify({
+    choices: [{ message: { content: "Jawaban utuh" }, finish_reason: "stop" }],
+  });
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => "application/json" },
+    body: bodyOf([plainJson]),
+  });
+
+  const fallback = await sw.handleAiChat("r2", { messages: [{ role: "user", content: "hi2" }] });
+  assert.equal(fallback.ok, true);
+  assert.equal(fallback.content, "Jawaban utuh");
+  assert.equal(fallback.finishReason, "stop");
+
+  // Gateway menolak stream:true → retry tanpa streaming, lalu dicache per endpoint
+  let calls = 0;
+  globalThis.fetch = async (_url, init) => {
+    calls++;
+    const body = JSON.parse(init.body);
+    bodies.push(body);
+    if (body.stream) {
+      return {
+        ok: false,
+        status: 400,
+        text: async () => '{"error":{"message":"stream is not supported"}}',
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      body: bodyOf([JSON.stringify({ choices: [{ message: { content: "Tanpa stream" }, finish_reason: "stop" }] })]),
+    };
+  };
+
+  const noStreamRes = await sw.handleAiChat("r3", { messages: [{ role: "user", content: "hi3" }] });
+  assert.equal(noStreamRes.ok, true);
+  assert.equal(noStreamRes.content, "Tanpa stream");
+  assert.equal(calls, 2);
+  assert.equal(bodies[bodies.length - 1].stream, undefined);
+
+  const cachedNoStream = await sw.handleAiChat("r4", { messages: [{ role: "user", content: "hi4" }] });
+  assert.equal(cachedNoStream.ok, true);
+  assert.equal(calls, 3);
+  assert.equal(bodies[bodies.length - 1].stream, undefined);
+});
+
+test("regression: aiClient port fallback (no recursion), stream abort, embedded SSE/JSON errors, and URL fetch guard", async (t) => {
+  const origChrome = globalThis.chrome;
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origMO = globalThis.MutationObserver;
+  t.after(() => {
+    globalThis.chrome = origChrome;
+    globalThis.fetch = origFetch;
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.MutationObserver = origMO;
+    delete globalThis.MentariAiProtocol;
+    delete globalThis.MentariAiClient;
+    delete globalThis.MentariFetchGuard;
+    delete globalThis.__MENTARI_FORUM_SORT_LOADED__;
+  });
+
+  const protocol = loadFresh(PROTOCOL_PATH, ["MentariAiProtocol"]);
+  globalThis.MentariAiProtocol = protocol;
+
+  // 1. preferStream: true port fallback (connect throw + early disconnect) must NOT recurse infinitely
+  let chatCalls = 0;
+  let connectMode = "throw";
+  globalThis.chrome = {
+    runtime: {
+      id: "ext-test",
+      lastError: null,
+      connect() {
+        if (connectMode === "throw") throw new Error("port unavailable");
+        const listeners = { msg: [], disc: [] };
+        return {
+          onMessage: { addListener: (fn) => listeners.msg.push(fn) },
+          onDisconnect: { addListener: (fn) => listeners.disc.push(fn) },
+          postMessage() {
+            queueMicrotask(() => listeners.disc.forEach((fn) => fn()));
+          },
+          disconnect() {},
+        };
+      },
+      sendMessage(msg, cb) {
+        if (msg?.type === "mentari:ai-get-config") {
+          cb({ ok: true, config: { hasApiKey: true, baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" } });
+          return;
+        }
+        if (msg?.type === "mentari:ai-chat") {
+          chatCalls++;
+          cb({ ok: true, status: 200, content: `fallback-${chatCalls}`, finishReason: "stop", partial: true });
+          return;
+        }
+        cb({});
+      },
+    },
+    storage: { onChanged: { addListener() {} } },
+  };
+
+  const client = loadFresh(AI_CLIENT_PATH, ["MentariAiClient"]);
+  const r1 = await client.chatCompletion({ messages: [{ role: "user", content: "hi" }], preferStream: true });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.content, "fallback-1");
+  assert.equal(r1.partial, true);
+  assert.equal(chatCalls, 1);
+
+  connectMode = "disconnect";
+  const r2 = await client.chatCompletion({ messages: [{ role: "user", content: "hi" }], preferStream: true });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.content, "fallback-2");
+  assert.equal(chatCalls, 2);
+
+  // 2. stream port ERROR { aborted: true } rejects with AbortError
+  globalThis.chrome.runtime.connect = () => {
+    const listeners = { msg: [], disc: [] };
+    return {
+      onMessage: { addListener: (fn) => listeners.msg.push(fn) },
+      onDisconnect: { addListener: (fn) => listeners.disc.push(fn) },
+      postMessage(m) {
+        if (m?.type === "START") {
+          queueMicrotask(() => listeners.msg.forEach((fn) => fn({ type: "ERROR", status: 0, aborted: true, error: "Aborted" })));
+        }
+      },
+      disconnect() {},
+    };
+  };
+  await assert.rejects(
+    client.streamChatCompletion({ messages: [{ role: "user", content: "abort-me" }] }),
+    (err) => err.name === "AbortError"
+  );
+
+  // 3. Embedded { error } in SSE and in HTTP 200 JSON ReadableStream fallback returns retryable: false
+  const encoder = new TextEncoder();
+  const bodyOf = (chunks) => ({
+    getReader() {
+      let idx = 0;
+      return {
+        async read() {
+          if (idx >= chunks.length) return { done: true, value: undefined };
+          return { done: false, value: encoder.encode(chunks[idx++]) };
+        },
+        async cancel() {},
+        releaseLock() {},
+      };
+    },
+  });
+
+  const sseErr = await client.streamChatCompletion({
+    baseUrl: "https://api.openai.com/v1",
+    apiKey: "sk-test",
+    model: "gpt-4o-mini",
+    messages: [{ role: "user", content: "hi" }],
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/event-stream" },
+      body: bodyOf(['data: {"error":{"message":"Invalid API key"}}\n\n']),
+    }),
+  });
+  assert.equal(sseErr.ok, false);
+  assert.equal(sseErr.retryable, false);
+  assert.match(sseErr.error, /Invalid API key/);
+
+  const jsonBodyErr = await client.streamChatCompletion({
+    baseUrl: "https://api.openai.com/v1",
+    apiKey: "sk-test",
+    model: "gpt-4o-mini",
+    messages: [{ role: "user", content: "hi" }],
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      body: bodyOf(['{"error":{"message":"Quota exceeded"}}']),
+    }),
+  });
+  assert.equal(jsonBodyErr.ok, false);
+  assert.equal(jsonBodyErr.retryable, false);
+  assert.match(jsonBodyErr.error, /Quota exceeded/);
+
+  // 4. MentariFetchGuard classifies URL instances (not passthrough)
+  const seenUrls = [];
+  globalThis.window = {
+    location: { origin: "https://mentari.unpam.ac.id", href: "https://mentari.unpam.ac.id/dashboard" },
+    fetch: async (input) => {
+      seenUrls.push(input instanceof URL ? input.href : String(input));
+      return { ok: true, status: 200, headers: new Map(), clone() { return this; }, text: async () => "{}" };
+    },
+  };
+  globalThis.document = { readyState: "complete", addEventListener() {}, getElementById: () => null };
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
+  const guard = loadFresh(FETCH_GUARD_PATH, ["MentariFetchGuard"]);
+  const kuesRes = await globalThis.window.fetch(new URL("https://mentari.unpam.ac.id/api/kuesioner/MK123/SEC456"));
+  assert.equal(kuesRes.status, 200);
+  const kuesJson = kuesRes.json ? await kuesRes.json() : JSON.parse(await kuesRes.text());
+  assert.deepEqual(kuesJson, { kuesioner: [] });
+  assert.equal(seenUrls.length, 0, "kuesioner URL instance must be intercepted, not passed through");
+  assert.ok(guard);
+});
+
+test("forumSort: .mt-chip.todo beats 100%, negations like 'Belum selesai' stay unfinished, and alphabetical tiebreak", (t) => {
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  t.after(() => {
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    delete globalThis.__MENTARI_FORUM_SORT_LOADED__;
+  });
+
+  globalThis.window = {};
+  globalThis.document = undefined;
+  delete require.cache[require.resolve(FORUM_SORT_PATH)];
+  const forumSort = require(FORUM_SORT_PATH);
+
+  const makeCard = ({ title, todo = false, ok = false, badges = [] }) => ({
+    querySelector(sel) {
+      if (sel === ".mt-course-title") return { textContent: title };
+      if (sel === ".mt-chip.todo") return todo ? {} : null;
+      if (sel === ".mt-chip.ok") return ok ? {} : null;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes(".badge")) return badges.map((textContent) => ({ textContent }));
+      return [];
+    },
+  });
+
+  const todoWith100 = makeCard({ title: "Matkul B", todo: true, badges: ["100%"] });
+  const negatedBadge = makeCard({ title: "Matkul A", badges: ["Belum selesai"] });
+  const okChip = makeCard({ title: "Matkul C", ok: true });
+  const doneBadge = makeCard({ title: "Matkul D", badges: ["Selesai"] });
+
+  assert.equal(forumSort.isCourseCompleted(todoWith100), false);
+  assert.equal(forumSort.isCourseCompleted(negatedBadge), false);
+  assert.equal(forumSort.isCourseCompleted(okChip), true);
+  assert.equal(forumSort.isCourseCompleted(doneBadge), true);
+
+  const sorted = [okChip, todoWith100, doneBadge, negatedBadge].sort(forumSort.compareCourses);
+  assert.deepEqual(
+    sorted.map((c) => forumSort.getCourseTitle(c)),
+    ["Matkul A", "Matkul B", "Matkul C", "Matkul D"]
+  );
+});
+

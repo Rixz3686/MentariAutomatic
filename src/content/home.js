@@ -363,6 +363,12 @@
     if (document.body && !(bgReplaced && headingUpdated && document.getElementById(CARD_ID))) {
       bodyObs = new MutationObserver(scheduleEnhance);
       bodyObs.observe(document.body, { childList: true, subtree: true });
+      setTimeout(() => {
+        if (bodyObs) {
+          bodyObs.disconnect();
+          bodyObs = null;
+        }
+      }, 15000);
     }
   }
 

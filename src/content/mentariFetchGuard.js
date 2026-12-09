@@ -496,7 +496,8 @@
     }
 
     async function executeFetch(input, init, isBypass) {
-      const reqUrl = typeof input === "string" ? input : input?.url || "";
+      const reqUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input?.url || "";
       const reqMethod = init?.method || (typeof input === "object" && input?.method) || "GET";
       const info = classifyRequest(reqUrl, reqMethod, isBypass);
 
@@ -690,7 +691,7 @@
     });
     const root = document.body || document.documentElement;
     if (root) {
-      rootObserver.observe(root, { childList: true, subtree: !document.body });
+      rootObserver.observe(root, { childList: true });
     }
   }
 
@@ -698,7 +699,6 @@
     chrome.runtime.onMessage.addListener((msg, sender) => {
       if (!chrome?.runtime?.id || sender?.id !== chrome.runtime.id || sender?.tab) return false;
       if (msg?.type === "mentari:toggle-panel") {
-        guard.notifyPopupOpened();
         setTimeout(() => {
           if (isPopupActive()) guard.notifyPopupOpened();
         }, 30);

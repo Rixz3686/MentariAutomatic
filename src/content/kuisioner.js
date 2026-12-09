@@ -812,7 +812,7 @@
     }, 1000);
     } finally {
       if (activeAbort === runAbort) activeAbort = null;
-      if (pendingHref === targetHref && !handledHref) pendingHref = "";
+      if (pendingHref === targetHref && handledHref !== targetHref) pendingHref = "";
     }
   }
 
@@ -936,7 +936,8 @@
     const runId = ++activeRunId;
     clearCountdown();
 
-    const courseCode = btn.dataset.courseCode;
+    try {
+      const courseCode = btn.dataset.courseCode;
     const sectionCode = btn.dataset.sectionCode;
     const solver = getSolver();
     if (!courseCode || !sectionCode || !solver) {
@@ -1055,10 +1056,13 @@
 
     const row = btn.closest(".mt-item, .mt-act-row, li") || btn.parentElement?.parentElement;
     const todoChip = row?.querySelector(".mt-chip.todo");
-    if (todoChip) {
-      todoChip.classList.remove("todo");
-      todoChip.classList.add("ok");
-      todoChip.textContent = "Selesai";
+      if (todoChip) {
+        todoChip.classList.remove("todo");
+        todoChip.classList.add("ok");
+        todoChip.textContent = "Selesai";
+      }
+    } finally {
+      if (activeAbort === clickAbort) activeAbort = null;
     }
   }
 
@@ -1104,6 +1108,10 @@
             });
           } finally {
             btn.dataset.mkBusy = "0";
+            if (!btn.classList.contains("done") && btn.disabled) {
+              btn.disabled = false;
+              btn.innerHTML = prevHtml;
+            }
           }
         },
         true

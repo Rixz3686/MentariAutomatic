@@ -384,6 +384,132 @@
     return /gemini-2\.5/i.test(String(model || ""));
   }
 
+  const MAX_SSE_BUFFER_CHARS = 2 * 1024 * 1024;
+
+  /**
+   * Incremental SSE decoder (Server-Sent Events) for streaming AI responses.
+   * Tolerates chunk boundaries that split a line, CRLF/LF, comment lines,
+   * the "data:" prefix, and the [DONE] sentinel.
+   * Never buffers more than maxBufferChars to stay memory-safe.
+   */
+  function createSseDecoder(options = {}) {
+    const maxBuffer = Number(options.maxBufferChars) > 0 ? Number(options.maxBufferChars) : MAX_SSE_BUFFER_CHARS;
+    let buffer = "";
+    let done = false;
+    let sawData = false;
+
+    function consume(text, final) {
+      buffer += String(text || "");
+      if (buffer.length > maxBuffer) {
+        throw new Error("Respons streaming AI melebihi batas aman.");
+      }
+      const parts = buffer.split(/\r?\n/);
+      buffer = final ? "" : parts.pop() || "";
+      const payloads = [];
+      for (const line of parts) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith(":")) continue;
+        if (!/^data:/i.test(trimmed)) continue;
+        const data = trimmed.slice(5).trim();
+        if (!data) continue;
+        if (data === "[DONE]") {
+          done = true;
+          continue;
+        }
+        sawData = true;
+        payloads.push(data);
+      }
+      return payloads;
+    }
+
+    return {
+      push(text) {
+        return consume(text, false);
+      },
+      flush() {
+        return buffer ? consume("", true) : [];
+      },
+      get done() {
+        return done;
+      },
+      get sawData() {
+        return sawData;
+      },
+    };
+  }
+
+  function isEventStreamResponse(headers) {
+    try {
+      const contentType = typeof headers?.get === "function" ? headers.get("content-type") : "";
+      return /text\/event-stream|application\/(?:x-)?ndjson/i.test(String(contentType || ""));
+    } catch {
+      return false;
+    }
+  }
+
+  function hasReadableStream(response) {
+    return Boolean(response && response.body && typeof response.body.getReader === "function");
+  }
+
+  function joinStreamParts(parts) {
+    if (Array.isArray(parts)) {
+      return parts.map((part) => readPartText(part?.text ?? part)).join("");
+    }
+    return readPartText(parts);
+  }
+
+  /** Extracts the incremental text delta from an OpenAI/Gemini/Anthropic stream object. */
+  function extractDeltaText(payload) {
+    if (!payload || typeof payload !== "object") return "";
+    const choice = Array.isArray(payload.choices) ? payload.choices[0] : null;
+    if (choice && typeof choice === "object") {
+      const delta = readPartText(choice.delta?.content);
+      if (delta) return delta;
+      if (typeof choice.text === "string" && choice.text) return choice.text;
+    }
+    if (typeof payload.output_text === "string" && payload.output_text) {
+      return payload.output_text;
+    }
+    if (Array.isArray(payload.candidates) && payload.candidates.length) {
+      const text = joinStreamParts(payload.candidates[0]?.content?.parts);
+      if (text) return text;
+    }
+    if (payload.type === "content_block_delta" && typeof payload.delta?.text === "string") {
+      return payload.delta.text;
+    }
+    return "";
+  }
+
+  /** Extracts reasoning/thinking deltas so UIs can show progress before the answer starts. */
+  function extractDeltaReasoning(payload) {
+    if (!payload || typeof payload !== "object") return "";
+    const choice = Array.isArray(payload.choices) ? payload.choices[0] : null;
+    const delta = choice && typeof choice === "object" ? choice.delta : null;
+    const reasoning = delta?.reasoning_content ?? delta?.reasoning;
+    return typeof reasoning === "string" ? reasoning : "";
+  }
+
+  /** Stable, collision-resistant key for AI response caching (exact-match prompts only). */
+  function hashPromptPayload(input = {}) {
+    const messages = Array.isArray(input.messages) ? input.messages : [];
+    const fingerprint = JSON.stringify({
+      b: String(input.baseUrl || ""),
+      m: String(input.model || ""),
+      t: Number(input.temperature) || 0,
+      x: Number(input.maxTokens) || 0,
+      p: Number(input.topP) || 0,
+      g: messages.map((msg) => [String(msg?.role || ""), String(msg?.content ?? "")]),
+    });
+    let h1 = 2166136261;
+    let h2 = 5381;
+    for (let i = 0; i < fingerprint.length; i++) {
+      const code = fingerprint.charCodeAt(i);
+      h1 = Math.imul(h1 ^ code, 16777619);
+      h2 = (Math.imul(h2, 33) ^ code) >>> 0;
+    }
+    return `${(h1 >>> 0).toString(36)}${h2.toString(36)}${fingerprint.length.toString(36)}`;
+  }
+
   function parseRetryAfterMs(headerVal) {
     const raw = String(headerVal || "").trim();
     if (!raw) return null;
@@ -458,6 +584,13 @@
     parseRetryAfterMs,
     isMaxCompletionTokensError,
     extractModelIds,
+    MAX_SSE_BUFFER_CHARS,
+    createSseDecoder,
+    isEventStreamResponse,
+    hasReadableStream,
+    extractDeltaText,
+    extractDeltaReasoning,
+    hashPromptPayload,
   };
 
   root.MentariAiProtocol = protocol;
